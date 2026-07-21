@@ -1,0 +1,159 @@
+services:
+  # ─────────────────────────────────────────────────────────────
+  # 原始时序层 (Raw Time-Series Layer)
+  # 存储手表同步的睡眠/心率高频时序数据及原始训练日志
+  # ─────────────────────────────────────────────────────────────
+  mongodb:
+    image: mongo:7.0
+    container_name: biosync-mongodb
+    restart: unless-stopped
+    ports:
+      - "27017:27017"
+    environment:
+      MONGO_INITDB_ROOT_USERNAME: ${MONGO_USER:-biosync}
+      MONGO_INITDB_ROOT_PASSWORD: ${MONGO_PASSWORD:-biosync_dev_pwd}
+      MONGO_INITDB_DATABASE: ${MONGO_DB:-biosync}
+    volumes:
+      - mongo_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--eval", "db.adminCommand('ping')"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    networks:
+      - biosync-net
+
+  # ─────────────────────────────────────────────────────────────
+  # 知识图谱层 (Knowledge Graph Layer)
+  # 四层图谱: 用户状态 / 解剖学部位 / 动作模式 / 替代动作
+  # ─────────────────────────────────────────────────────────────
+  neo4j:
+    image: neo4j:5.20-community
+    container_name: biosync-neo4j
+    restart: unless-stopped
+    ports:
+      - "7474:7474"   # HTTP browser
+      - "7687:7687"   # Bolt protocol
+    environment:
+      NEO4J_AUTH: ${NEO4J_USER:-neo4j}/${NEO4J_PASSWORD:-biosync_dev_pwd}
+      NEO4J_PLUGINS: '["apoc"]'
+      NEO4J_dbms_security_procedures_unrestricted: apoc.*
+    volumes:
+      - neo4j_data:/data
+      - neo4j_logs:/logs
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider localhost:7474 || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+    networks:
+      - biosync-net
+
+  # ─────────────────────────────────────────────────────────────
+  # 向量检索层 (Vector Retrieval Layer) — Milvus + 依赖组件
+  # 存储运动解剖学知识 & 历史主观感受 Embeddings (RAG)
+  # ─────────────────────────────────────────────────────────────
+  etcd:
+    image: quay.io/coreos/etcd:v3.5.14
+    container_name: biosync-etcd
+    restart: unless-stopped
+    environment:
+      - ETCD_AUTO_COMPACTION_MODE=revision
+      - ETCD_AUTO_COMPACTION_RETENTION=1000
+      - ETCD_QUOTA_BACKEND_BYTES=4294967296
+      - ETCD_SNAPSHOT_COUNT=50000
+    volumes:
+      - etcd_data:/etcd
+    command: etcd -advertise-client-urls=http://etcd:2379 -listen-client-urls http://0.0.0.0:2379 --data-dir /etcd
+    healthcheck:
+      test: ["CMD", "etcdctl", "endpoint", "health"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+    networks:
+      - biosync-net
+
+  minio:
+    image: minio/minio:RELEASE.2024-05-28T17-19-04Z
+    container_name: biosync-minio
+    restart: unless-stopped
+    environment:
+      MINIO_ACCESS_KEY: minioadmin
+      MINIO_SECRET_KEY: minioadmin
+    volumes:
+      - minio_data:/minio_data
+    command: minio server /minio_data --console-address ":9001"
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 30s
+      timeout: 20s
+      retries: 3
+    networks:
+      - biosync-net
+
+  milvus:
+    image: milvusdb/milvus:v2.4.6
+    container_name: biosync-milvus
+    restart: unless-stopped
+    command: ["milvus", "run", "standalone"]
+    environment:
+      ETCD_ENDPOINTS: etcd:2379
+      MINIO_ADDRESS: minio:9000
+    volumes:
+      - milvus_data:/var/lib/milvus
+    ports:
+      - "19530:19530"   # gRPC
+      - "9091:9091"     # metrics/health
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9091/healthz"]
+      interval: 30s
+      start_period: 90s
+      timeout: 20s
+      retries: 3
+    depends_on:
+      - etcd
+      - minio
+    networks:
+      - biosync-net
+
+  # ─────────────────────────────────────────────────────────────
+  # BioSync 应用层 (FastAPI Agent Service)
+  # ─────────────────────────────────────────────────────────────
+  api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: biosync-api
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    environment:
+      MONGO_URI: mongodb://${MONGO_USER:-biosync}:${MONGO_PASSWORD:-biosync_dev_pwd}@mongodb:27017/${MONGO_DB:-biosync}?authSource=admin
+      NEO4J_URI: bolt://neo4j:7687
+      MILVUS_HOST: milvus
+      MILVUS_PORT: "19530"
+    volumes:
+      - ./app:/code/app
+    depends_on:
+      mongodb:
+        condition: service_healthy
+      neo4j:
+        condition: service_healthy
+      milvus:
+        condition: service_healthy
+    networks:
+      - biosync-net
+
+networks:
+  biosync-net:
+    driver: bridge
+
+volumes:
+  mongo_data:
+  neo4j_data:
+  neo4j_logs:
+  etcd_data:
+  minio_data:
+  milvus_data:
